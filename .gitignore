@@ -1,0 +1,6 @@
+_env
+.env
+enterprise-attack.json
+output.txt
+__pycache__/
+*.pyc
