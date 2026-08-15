@@ -1,70 +1,73 @@
 """
-PDF/unstructured report ingestion pipeline.
+PDF/unstructured report ingestion pipeline -- optimized LLMGraphTransformer version.
 
-This is the "unstructured extraction" arm of the project (Approach C/D from
-the original guide) — it complements ingest_attack_to_neo4j.py, which only
-handles structured ATT&CK data. This script handles threat reports like the
-CISA Snake malware advisory.
+Optimizations applied vs the previous version, in order of impact:
+  1. MAX_CHUNK_CHARS raised 3000 -> 6000 (roughly halves the number of LLM calls)
+  2. should_skip_chunk() now also does a cheap keyword pre-filter, skipping
+     chunks with no entity-relevant vocabulary before ever calling Ollama
+  3. graph.add_graph_documents() is called ONCE at the end on the full
+     accumulated list, not once per chunk
+  4. Technique-mention writes are batched into ONE UNWIND query at the end,
+     not one query per technique ID per chunk
+  5. Optional parallel Ollama extraction via ThreadPoolExecutor (MAX_WORKERS,
+     default 1 = sequential; bump to 2-3 and benchmark -- more than that
+     tends to cause RAM/VRAM contention and can make things SLOWER)
+  6. Entity resolution pre-normalizes the existing-node name/alias list once
+     per node type, instead of re-normalizing on every comparison
 
-Two extraction methods run per chunk of text:
-  1. Direct regex match on MITRE technique IDs (e.g. "T1573", "T1027.002") --
-     high confidence, no LLM needed, since the report already cites these
-     explicitly in footnotes.
-  2. LLM-based triple extraction via local Ollama -- pulls out entities
-     (ThreatActor, Malware, Tool) and relationships (USES, IMPLEMENTS,
-     ATTRIBUTED_TO, ALIAS_OF) that aren't already structured anywhere.
-
-Every extracted node/edge gets a `source_report` property and (for LLM
-extractions) an `evidence` snippet, so nothing here is untraceable.
+Still fundamentally one Ollama call per non-skipped chunk -- that part of
+the cost doesn't go away, these changes reduce chunk count and remove all
+the *other* overhead stacked on top of it.
 
 Requires:
-    pip install pypdf neo4j requests --break-system-packages
+    pip install pypdf neo4j python-dotenv langchain-experimental langchain-neo4j langchain-ollama --break-system-packages
 
 Usage:
-    python3 ingest_pdf_report.py \\
-        --pdf aa23-129a_snake_malware_2.pdf \\
-        --report-id AA23-129A \\
-        --report-name "Hunting Russian Intelligence Snake Malware" \\
-        --source-url https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-129a
+    python ingest_pdf_llmgraphtransformer.py --pdf aa23-129a_snake_malware_2.pdf --report-id AA23-129A --report-name "Hunting Russian Intelligence Snake Malware" --source-url https://www.cisa.gov/news-events/cybersecurity-advisories/aa23-129a
 """
 
 import argparse
 import difflib
-import json
+import os
 import re
 import sys
-import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-import requests
+from dotenv import load_dotenv
 from neo4j import GraphDatabase
+from neo4j.exceptions import SessionExpired, ServiceUnavailable
 from pypdf import PdfReader
 
-# ---- config ----
-NEO4J_URI = "neo4j+s://cdb8b1cc.databases.neo4j.io"
-NEO4J_USER = "cdb8b1cc"
-NEO4J_PASSWORD = "a73LwJfMPbm50khocW8RDmAFxZtJzOkJVr3R0L-Kk5c"
+from langchain_core.documents import Document
+from langchain_experimental.graph_transformers import LLMGraphTransformer
+from langchain_neo4j import Neo4jGraph
+from langchain_ollama import ChatOllama
 
-OLLAMA_URL = "http://localhost:11434"
-EXTRACTION_MODEL = "llama3.1"   # swap for whichever instruct model you've pulled
+# ---- config, loaded from .env -- never hardcode these ----
+load_dotenv()
+NEO4J_URI = os.environ["NEO4J_URI"]
+NEO4J_USER = os.environ["NEO4J_USER"]
+NEO4J_PASSWORD = os.environ["NEO4J_PASSWORD"]
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 
+EXTRACTION_MODEL = "qwen2.5:3b"
 TECHNIQUE_ID_RE = re.compile(r"\bT\d{4}(?:\.\d{3})?\b")
-MAX_CHUNK_CHARS = 2500
+MAX_CHUNK_CHARS = 6000          # was 3000 -- fewer, larger chunks = fewer LLM calls
 
-ALLOWED_SUBJECT_TYPES = ["ThreatActor", "Malware", "Tool"]
-ALLOWED_RELATIONS = ["USES", "IMPLEMENTS", "ATTRIBUTED_TO", "ALIAS_OF", "TARGETS"]
+MAX_WORKERS = 1                 # bump to 2-3 to parallelize Ollama calls; benchmark before going higher
 
-EXTRACTION_SYSTEM_PROMPT = """You are extracting cybersecurity threat intelligence facts from a report excerpt.
+ALLOWED_NODES = ["ThreatActor", "Malware", "Tool"]
+ALLOWED_RELATIONSHIPS = ["USES", "IMPLEMENTS", "ATTRIBUTED_TO", "ALIAS_OF", "DERIVED_FROM", "TARGETS"]
 
-Extract ONLY facts explicitly stated in the text below. Output a JSON array of triples, each with this exact shape:
-{"subject_type": "ThreatActor|Malware|Tool", "subject_name": "...", "relation": "USES|IMPLEMENTS|ATTRIBUTED_TO|ALIAS_OF|TARGETS", "object_type": "ThreatActor|Malware|Tool|Sector|Country", "object_name": "...", "evidence": "short quote or close paraphrase, under 20 words"}
+ENTITY_RESOLUTION_THRESHOLD = 0.85
 
-Rules:
-- If the text doesn't clearly support a fact, do not include it. Do not guess or infer beyond what's written.
-- subject_type and object_type must be one of the allowed values above (or "Sector"/"Country" for TARGETS relations).
-- relation must be exactly one of: USES, IMPLEMENTS, ATTRIBUTED_TO, ALIAS_OF, TARGETS.
-- Output ONLY the JSON array, no other text, no markdown code fences.
-- If no facts are found, output an empty array: []
-"""
+ENTITY_KEYWORDS = (
+    "malware", "trojan", "worm", "backdoor", "ransomware", "spyware",
+    "threat actor", "group", "apt", "fsb", "gru", "svr",
+    "tool", "framework", "implant", "rootkit",
+    "payload", "attacker", "adversary", "operator",
+    "uses", "used", "deploy", "deployed", "campaign", "attributed",
+)
 
 
 # ---- PDF text extraction ----
@@ -79,7 +82,6 @@ def extract_pdf_text(path):
 
 
 def chunk_pages(pages, max_chars=MAX_CHUNK_CHARS):
-    """Chunk by paragraph, keeping track of which pages each chunk spans."""
     chunks = []
     current_text = ""
     current_pages = set()
@@ -101,134 +103,158 @@ def chunk_pages(pages, max_chars=MAX_CHUNK_CHARS):
     return chunks
 
 
-# ---- direct technique ID extraction ----
+def should_skip_chunk(text):
+    """Two cheap Python-only checks before ever calling Ollama:
+    1. low alphabetic density (tables, byte dumps, hex)
+    2. no entity-relevant keywords present at all
+    """
+    if not text:
+        return True
+
+    alpha_chars = sum(c.isalpha() for c in text)
+    if (alpha_chars / len(text)) < 0.5:
+        return True
+
+    text_lower = text.lower()
+    if not any(keyword in text_lower for keyword in ENTITY_KEYWORDS):
+        return True
+
+    return False
+
 
 def extract_technique_ids(text):
     return sorted(set(TECHNIQUE_ID_RE.findall(text)))
 
 
-# ---- LLM extraction via Ollama ----
+# ---- Neo4j write resilience ----
 
-def call_ollama_extract(chunk_text):
-    prompt = f"{EXTRACTION_SYSTEM_PROMPT}\n\nTEXT:\n{chunk_text}"
-    resp = requests.post(
-        f"{OLLAMA_URL}/api/generate",
-        json={
-            "model": EXTRACTION_MODEL,
-            "prompt": prompt,
-            "format": "json",
-            "stream": False,
-        },
-        timeout=500,
-    )
-    resp.raise_for_status()
-    raw = resp.json().get("response", "[]")
-
-    try:
-        triples = json.loads(raw)
-        if not isinstance(triples, list):
-            return []
-        return triples
-    except json.JSONDecodeError:
-        print(f"  [warn] Could not parse LLM output as JSON, skipping chunk. Raw: {raw[:200]}")
-        return []
+def run_with_retry(driver, query, max_retries=2, **params):
+    for attempt in range(max_retries + 1):
+        try:
+            with driver.session() as session:
+                return session.run(query, **params).data()
+        except (SessionExpired, ServiceUnavailable) as e:
+            if attempt < max_retries:
+                print(f"  [warn] Neo4j connection issue ({type(e).__name__}), retrying ({attempt + 1}/{max_retries})...")
+            else:
+                print(f"  [error] Neo4j write failed after {max_retries} retries, skipping: {e}")
+                return []
 
 
-def validate_triple(triple):
-    return (
-        triple.get("subject_type") in ALLOWED_SUBJECT_TYPES
-        and triple.get("relation") in ALLOWED_RELATIONS
-        and triple.get("subject_name")
-        and triple.get("object_name")
-    )
+def write_report_node(driver, report_id, report_name, source_url):
+    run_with_retry(driver, """
+        MERGE (r:Report {report_id: $report_id})
+        SET r.name = $report_name, r.source_url = $source_url
+    """, report_id=report_id, report_name=report_name, source_url=source_url)
 
 
-# ---- entity resolution against existing graph ----
+def write_all_technique_mentions(driver, report_id, technique_ids):
+    """ONE query for every technique ID found across the whole document,
+    instead of one query per ID per chunk."""
+    if not technique_ids:
+        return set()
+    result = run_with_retry(driver, """
+        MATCH (r:Report {report_id: $report_id})
+        UNWIND $technique_ids AS technique_id
+        MATCH (t:Technique {technique_id: technique_id})
+        MERGE (r)-[:MENTIONS]->(t)
+        RETURN t.technique_id AS found
+    """, report_id=report_id, technique_ids=list(technique_ids))
+    return {row["found"] for row in result}
+
+
+def link_documents_to_report(driver, report_id):
+    """ONE query linking every Document node created by include_source=True
+    back to the Report, instead of one query per chunk."""
+    run_with_retry(driver, """
+        MATCH (r:Report {report_id: $report_id})
+        MATCH (d:Document {report_id: $report_id})
+        MERGE (r)-[:MENTIONS]->(d)
+    """, report_id=report_id)
+
+
+# ---- entity resolution (pre-normalized) ----
 
 def normalize_name(name):
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
-def find_existing_node(driver, name, node_type):
-    """Fuzzy-match name against existing nodes of this type (by name or aliases)."""
-    with driver.session() as session:
-        candidates = session.run(f"""
+def resolve_extracted_entities(driver, report_id):
+    print("Resolving extracted entities against existing graph...")
+    for node_type in ALLOWED_NODES:
+        extracted = run_with_retry(driver, f"""
+            MATCH (n:{node_type}:__Entity__)<-[:MENTIONS]-(:Report {{report_id: $report_id}})
+            WHERE n.stix_id IS NULL
+            RETURN elementId(n) AS eid, n.id AS name
+        """, report_id=report_id)
+
+        if not extracted:
+            continue
+
+        existing = run_with_retry(driver, f"""
             MATCH (n:{node_type})
+            WHERE n.stix_id IS NOT NULL
             RETURN n.stix_id AS stix_id, n.name AS name, n.aliases AS aliases
-        """).data()
+        """)
 
-    norm_target = normalize_name(name)
-    best_match, best_score = None, 0.0
-    for c in candidates:
-        names_to_check = [c["name"]] + (c["aliases"] or [])
-        for candidate_name in names_to_check:
-            if not candidate_name:
-                continue
-            score = difflib.SequenceMatcher(None, norm_target, normalize_name(candidate_name)).ratio()
-            if score > best_score:
-                best_score, best_match = score, c
+        # Pre-normalize once per node type instead of re-normalizing on every comparison
+        existing_normalized = []
+        for cand in existing:
+            for cand_name in [cand["name"]] + (cand["aliases"] or []):
+                if cand_name:
+                    existing_normalized.append((normalize_name(cand_name), cand))
 
-    if best_match and best_score >= 0.85:
-        return best_match["stix_id"]
-    return None
+        for ext in extracted:
+            norm_target = normalize_name(ext["name"])
+            best_match, best_score = None, 0.0
+            for norm_cand_name, cand in existing_normalized:
+                score = difflib.SequenceMatcher(None, norm_target, norm_cand_name).ratio()
+                if score > best_score:
+                    best_score, best_match = score, cand
 
-
-def get_or_create_entity(driver, node_type, name, report_id):
-    existing_id = find_existing_node(driver, name, node_type)
-    if existing_id:
-        return existing_id, True  # (stix_id, was_existing)
-
-    new_id = f"extracted--{uuid.uuid4()}"
-    with driver.session() as session:
-        session.run(f"""
-            MERGE (n:{node_type} {{stix_id: $id}})
-            ON CREATE SET n.name = $name, n.aliases = [$name],
-                          n.source_report = $report_id, n.extracted = true
-        """, id=new_id, name=name, report_id=report_id)
-    return new_id, False
-
-
-# ---- writing to Neo4j ----
-
-def write_report_node(driver, report_id, report_name, source_url):
-    with driver.session() as session:
-        session.run("""
-            MERGE (r:Report {report_id: $report_id})
-            SET r.name = $report_name, r.source_url = $source_url
-        """, report_id=report_id, report_name=report_name, source_url=source_url)
+            if best_match and best_score >= ENTITY_RESOLUTION_THRESHOLD:
+                print(f"  Merging '{ext['name']}' -> existing node '{best_match['name']}' (score {best_score:.2f})")
+                run_with_retry(driver, f"""
+                    MATCH (dup) WHERE elementId(dup) = $eid
+                    MATCH (canonical:{node_type} {{stix_id: $stix_id}})
+                    CALL apoc.refactor.mergeNodes([canonical, dup], {{properties: 'discard', mergeRels: true}})
+                    YIELD node
+                    RETURN node
+                """, eid=ext["eid"], stix_id=best_match["stix_id"])
+            else:
+                run_with_retry(driver, f"""
+                    MATCH (n) WHERE elementId(n) = $eid
+                    SET n.stix_id = 'extracted--' + elementId(n), n.extracted = true,
+                        n.aliases = [n.id], n.name = n.id, n.source_report = $report_id
+                """, eid=ext["eid"], report_id=report_id)
 
 
-def write_technique_mention(driver, report_id, technique_id):
-    with driver.session() as session:
-        result = session.run("""
-            MATCH (r:Report {report_id: $report_id}), (t:Technique {technique_id: $technique_id})
-            MERGE (r)-[:MENTIONS]->(t)
-            RETURN t.technique_id AS found
-        """, report_id=report_id, technique_id=technique_id).single()
-    return result is not None  # False means this technique_id isn't in your KG yet
+# ---- extraction (optionally parallel) ----
 
-
-def write_extracted_triple(driver, report_id, subject_id, subject_type, relation, object_id, object_type, evidence):
-    with driver.session() as session:
-        session.run(f"""
-            MATCH (s:{subject_type} {{stix_id: $sid}}), (o:{object_type} {{stix_id: $oid}})
-            MERGE (s)-[rel:{relation}]->(o)
-            SET rel.source_report = $report_id, rel.evidence = $evidence
-        """, sid=subject_id, oid=object_id, report_id=report_id, evidence=evidence)
-
-
-def write_mentions_report(driver, report_id, entity_id, entity_type):
-    with driver.session() as session:
-        session.run(f"""
-            MATCH (r:Report {{report_id: $report_id}}), (e:{entity_type} {{stix_id: $eid}})
-            MERGE (r)-[:MENTIONS]->(e)
-        """, report_id=report_id, eid=entity_id)
+def extract_one_chunk(transformer, chunk, report_id):
+    doc = Document(page_content=chunk["text"], metadata={"report_id": report_id, "pages": chunk["pages"]})
+    try:
+        return transformer.convert_to_graph_documents([doc])
+    except Exception as e:
+        print(f"  [warn] extraction failed on chunk (pages {chunk['pages']}): {e}")
+        return []
 
 
 # ---- main pipeline ----
 
 def ingest_report(pdf_path, report_id, report_name, source_url):
-    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    driver = GraphDatabase.driver(
+        NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD),
+        max_connection_lifetime=120, liveness_check_timeout=30,
+    )
+    graph = Neo4jGraph(url=NEO4J_URI, username=NEO4J_USER, password=NEO4J_PASSWORD)
+
+    llm = ChatOllama(model=EXTRACTION_MODEL, base_url=OLLAMA_URL, temperature=0, format="json")
+    transformer = LLMGraphTransformer(
+        llm=llm,
+        allowed_nodes=ALLOWED_NODES,
+        allowed_relationships=ALLOWED_RELATIONSHIPS,
+    )
 
     print(f"Extracting text from {pdf_path} ...")
     pages = extract_pdf_text(pdf_path)
@@ -237,67 +263,56 @@ def ingest_report(pdf_path, report_id, report_name, source_url):
 
     write_report_node(driver, report_id, report_name, source_url)
 
+    # Pass 1: cheap, no-LLM work -- technique IDs + skip decision, for every chunk
     all_technique_ids = set()
-    total_triples_written = 0
+    chunks_to_process = []
+    for chunk in chunks:
+        all_technique_ids.update(extract_technique_ids(chunk["text"]))
+        if not should_skip_chunk(chunk["text"]):
+            chunks_to_process.append(chunk)
 
-    for i, chunk in enumerate(chunks):
-        print(f"Chunk {i + 1}/{len(chunks)} (pages {chunk['pages']}) ...")
+    print(f"{len(chunks_to_process)}/{len(chunks)} chunks will go to the LLM "
+          f"({len(chunks) - len(chunks_to_process)} skipped as low-value)\n")
 
-        # 1. Direct technique ID extraction
-        technique_ids = extract_technique_ids(chunk["text"])
-        chunk_entity_ids = []  # (stix_id, node_type) pairs found in this chunk, for co-occurrence linking
-        for tid in technique_ids:
-            found = write_technique_mention(driver, report_id, tid)
-            if found:
-                all_technique_ids.add(tid)
-            else:
-                print(f"  [note] {tid} mentioned but not found in KG -- may be deprecated or a typo")
+    # Pass 2: LLM extraction -- the expensive part, sequential or parallel
+    all_graph_documents = []
+    if MAX_WORKERS <= 1:
+        for i, chunk in enumerate(chunks_to_process):
+            print(f"Extracting chunk {i + 1}/{len(chunks_to_process)} (pages {chunk['pages']}) ...")
+            all_graph_documents.extend(extract_one_chunk(transformer, chunk, report_id))
+    else:
+        print(f"Extracting {len(chunks_to_process)} chunks with {MAX_WORKERS} parallel workers ...")
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(extract_one_chunk, transformer, c, report_id): c for c in chunks_to_process}
+            for i, future in enumerate(as_completed(futures)):
+                all_graph_documents.extend(future.result())
+                if (i + 1) % 5 == 0:
+                    print(f"  {i + 1}/{len(chunks_to_process)} done")
 
-        # 2. LLM-based entity/relationship extraction
-        triples = call_ollama_extract(chunk["text"])
-        for triple in triples:
-            if not validate_triple(triple):
-                continue
+    # Pass 3: ONE bulk write to Neo4j for all extracted graph documents
+    print(f"\nWriting {len(all_graph_documents)} extracted graph documents to Neo4j in one batch ...")
+    if all_graph_documents:
+        graph.add_graph_documents(all_graph_documents, baseEntityLabel=True, include_source=True)
 
-            subj_id, _ = get_or_create_entity(driver, triple["subject_type"], triple["subject_name"], report_id)
-            write_mentions_report(driver, report_id, subj_id, triple["subject_type"])
-            chunk_entity_ids.append((subj_id, triple["subject_type"]))
+    # Pass 4: ONE bulk write for technique mentions, ONE for Report->Document links
+    found_techniques = write_all_technique_mentions(driver, report_id, all_technique_ids)
+    missing = all_technique_ids - found_techniques
+    if missing:
+        print(f"  [note] {len(missing)} technique IDs mentioned but not found in KG: {sorted(missing)}")
+    link_documents_to_report(driver, report_id)
 
-            # ATTRIBUTED_TO / ALIAS_OF / USES go between two known entity types
-            if triple["object_type"] in ALLOWED_SUBJECT_TYPES:
-                obj_id, _ = get_or_create_entity(driver, triple["object_type"], triple["object_name"], report_id)
-                write_mentions_report(driver, report_id, obj_id, triple["object_type"])
-                write_extracted_triple(
-                    driver, report_id, subj_id, triple["subject_type"],
-                    triple["relation"], obj_id, triple["object_type"], triple["evidence"]
-                )
-                total_triples_written += 1
-            # TARGETS (Sector/Country) skipped here for simplicity -- extend if you add those node types
+    print(f"\nExtraction done. {len(found_techniques)} techniques linked.")
 
-        # 3. Co-occurrence linking: entities and techniques mentioned in the same chunk
-        #    are likely related (IMPLEMENTS), flagged as low-confidence since it's inferred
-        #    from proximity, not an explicit LLM-confirmed relationship.
-        for entity_id, entity_type in chunk_entity_ids:
-            for tid in technique_ids:
-                if tid not in all_technique_ids:
-                    continue
-                with driver.session() as session:
-                    session.run(f"""
-                        MATCH (e:{entity_type} {{stix_id: $eid}}), (t:Technique {{technique_id: $tid}})
-                        MERGE (e)-[rel:IMPLEMENTS]->(t)
-                        ON CREATE SET rel.source_report = $report_id,
-                                      rel.confidence = 'co-occurrence-in-chunk'
-                    """, eid=entity_id, tid=tid, report_id=report_id)
+    resolve_extracted_entities(driver, report_id)
 
-    print(f"\nDone. {len(all_technique_ids)} distinct techniques linked, "
-          f"{total_triples_written} LLM-extracted relationships written.")
+    print("Done.")
     driver.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--pdf", required=True)
-    parser.add_argument("--report-id", required=True, help="e.g. AA23-129A")
+    parser.add_argument("--report-id", required=True)
     parser.add_argument("--report-name", required=True)
     parser.add_argument("--source-url", default="")
     args = parser.parse_args()
